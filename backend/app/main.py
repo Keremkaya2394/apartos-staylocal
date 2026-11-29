@@ -40,7 +40,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ApartOS + StayLocal API",
     description="Apartment management and booking platform",
-    version="1.5.0",
+    version="1.6.0",
     lifespan=lifespan,
 )
 
@@ -162,7 +162,7 @@ def settings_response(
 def root():
     return {
         "message": "Welcome to ApartOS API",
-        "version": "1.5.0",
+        "version": "1.6.0",
         "status": "running",
     }
 
@@ -379,6 +379,97 @@ def create_reservation(
     db.commit()
     db.refresh(reservation)
 
+    return reservation_response(reservation)
+
+
+@app.put(
+    "/api/reservations/{reservation_id}",
+    dependencies=[Depends(require_admin)],
+    response_model=ReservationResponse,
+)
+def update_reservation(
+    reservation_id: str,
+    data: ReservationCreate,
+    db: Session = Depends(get_db),
+):
+    guest_name = data.guestName.strip()
+
+    if not guest_name:
+        raise HTTPException(
+            status_code=422,
+            detail="Guest name cannot be empty.",
+        )
+
+    if data.checkOut <= data.checkIn:
+        raise HTTPException(
+            status_code=422,
+            detail="Check-out must be after check-in.",
+        )
+
+    # Lock the target apartment, as in reservation creation, to
+    # prevent two concurrent changes from booking the same dates.
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(:apartment_id)"),
+        {"apartment_id": data.apartmentId},
+    )
+
+    reservation = db.scalars(
+        select(Reservation)
+        .where(Reservation.id == reservation_id)
+        .with_for_update()
+    ).first()
+
+    if reservation is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Reservation not found.",
+        )
+
+    if reservation.status != "Confirmed":
+        raise HTTPException(
+            status_code=409,
+            detail="Cancelled reservations cannot be edited.",
+        )
+
+    apartment = db.get(Apartment, data.apartmentId)
+
+    if apartment is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Apartment not found.",
+        )
+
+    conflict = db.scalars(
+        select(Reservation).where(
+            Reservation.id != reservation_id,
+            Reservation.apartment_id == data.apartmentId,
+            Reservation.status == "Confirmed",
+            Reservation.check_in < data.checkOut,
+            Reservation.check_out > data.checkIn,
+        ).limit(1)
+    ).first()
+
+    if conflict is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This apartment is already reserved "
+                "for the selected dates."
+            ),
+        )
+
+    nights = (data.checkOut - data.checkIn).days
+    nightly_price = round(apartment.price, 2)
+
+    reservation.apartment_id = apartment.id
+    reservation.guest_name = guest_name
+    reservation.check_in = data.checkIn
+    reservation.check_out = data.checkOut
+    reservation.nightly_price = nightly_price
+    reservation.total_price = round(nights * nightly_price, 2)
+
+    db.commit()
+    db.refresh(reservation)
     return reservation_response(reservation)
 
 
