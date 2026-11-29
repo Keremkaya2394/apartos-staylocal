@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from .database import Base, engine, get_db
 from .models import Apartment, BusinessSettings, Reservation
 from .auth import router as auth_router, require_admin
+from .payment_history import router as payment_router, sync_legacy_payment
 
 
 DEFAULT_BUSINESS_SETTINGS = {
@@ -41,7 +42,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ApartOS + StayLocal API",
     description="Apartment management and booking platform",
-    version="1.7.0",
+    version="1.8.0",
     lifespan=lifespan,
 )
 
@@ -61,6 +62,7 @@ app.add_middleware(
 
 # Login endpoints remain public; /api/auth/me checks its token.
 app.include_router(auth_router)
+app.include_router(payment_router)
 
 # --------------------------------
 # Pydantic schemas
@@ -206,7 +208,7 @@ def settings_response(
 def root():
     return {
         "message": "Welcome to ApartOS API",
-        "version": "1.7.0",
+        "version": "1.8.0",
         "status": "running",
     }
 
@@ -425,6 +427,8 @@ def create_reservation(
     )
 
     db.add(reservation)
+    db.flush()  # Ensure the parent reservation exists for the FK.
+    sync_legacy_payment(db, reservation, paid)
     db.commit()
     db.refresh(reservation)
 
@@ -518,6 +522,9 @@ def update_reservation(
         else money(reservation.amount_paid or 0)
     )
     validate_paid(paid, new_total)
+    # A payment ledger must always agree with the cached amount_paid.
+    # Once dated payments exist, direct edits of that amount are blocked.
+    sync_legacy_payment(db, reservation, paid)
 
     reservation.apartment_id = apartment.id
     reservation.guest_name = guest_name
@@ -618,3 +625,4 @@ def save_settings(
     db.refresh(settings)
 
     return settings_response(settings)
+
