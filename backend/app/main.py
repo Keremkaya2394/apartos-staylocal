@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 from uuid import uuid4
 
@@ -40,7 +41,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ApartOS + StayLocal API",
     description="Apartment management and booking platform",
-    version="1.6.0",
+    version="1.7.0",
     lifespan=lifespan,
 )
 
@@ -83,6 +84,16 @@ class ReservationCreate(BaseModel):
     guestName: str = Field(min_length=1, max_length=150)
     checkIn: date
     checkOut: date
+    guestPhone: str | None = Field(default=None, max_length=30)
+    guestEmail: str | None = Field(default=None, max_length=254)
+    amountPaid: Decimal | None = Field(default=None, ge=0, decimal_places=2)
+
+    @field_validator("guestPhone", "guestEmail")
+    @classmethod
+    def clean_optional_contact(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
 
 
 class ReservationResponse(BaseModel):
@@ -94,6 +105,11 @@ class ReservationResponse(BaseModel):
     status: Literal["Confirmed", "Cancelled"]
     nightlyPrice: float
     totalPrice: float
+    guestPhone: str | None = None
+    guestEmail: str | None = None
+    amountPaid: float = 0
+    remainingBalance: float = 0
+    paymentStatus: Literal["Unpaid", "Partial", "Paid"] = "Unpaid"
 
 
 class BusinessSettingsSchema(BaseModel):
@@ -125,9 +141,32 @@ class BusinessSettingsSchema(BaseModel):
         return value
 
 
+def money(value: float | Decimal) -> Decimal:
+    return Decimal(str(value)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+
+
+def validate_paid(amount: Decimal, total: Decimal) -> None:
+    if amount < 0 or amount > total:
+        raise HTTPException(
+            status_code=422,
+            detail="Amount paid must be between zero and the total price.",
+        )
+
+
 def reservation_response(
     reservation: Reservation,
 ) -> ReservationResponse:
+    total = money(reservation.total_price)
+    paid = money(reservation.amount_paid or 0)
+    remaining = max(Decimal("0.00"), total - paid)
+    payment_status = (
+        "Unpaid" if paid == 0
+        else "Paid" if remaining == 0
+        else "Partial"
+    )
+
     return ReservationResponse(
         id=reservation.id,
         apartmentId=reservation.apartment_id,
@@ -137,6 +176,11 @@ def reservation_response(
         status=reservation.status,
         nightlyPrice=reservation.nightly_price,
         totalPrice=reservation.total_price,
+        guestPhone=reservation.guest_phone,
+        guestEmail=reservation.guest_email,
+        amountPaid=float(paid),
+        remainingBalance=float(remaining),
+        paymentStatus=payment_status,
     )
 
 
@@ -162,7 +206,7 @@ def settings_response(
 def root():
     return {
         "message": "Welcome to ApartOS API",
-        "version": "1.6.0",
+        "version": "1.7.0",
         "status": "running",
     }
 
@@ -363,11 +407,16 @@ def create_reservation(
     nights = (data.checkOut - data.checkIn).days
     nightly_price = round(apartment.price, 2)
     total_price = round(nights * nightly_price, 2)
+    paid = money(data.amountPaid) if data.amountPaid is not None else Decimal("0.00")
+    validate_paid(paid, money(total_price))
 
     reservation = Reservation(
         id=str(uuid4()),
         apartment_id=apartment.id,
         guest_name=guest_name,
+        guest_phone=data.guestPhone,
+        guest_email=data.guestEmail,
+        amount_paid=float(paid),
         check_in=data.checkIn,
         check_out=data.checkOut,
         status="Confirmed",
@@ -461,12 +510,27 @@ def update_reservation(
     nights = (data.checkOut - data.checkIn).days
     nightly_price = round(apartment.price, 2)
 
+    new_total = money(nights * nightly_price)
+    # Preserve the existing payment when an older frontend omits amountPaid.
+    paid = (
+        money(data.amountPaid)
+        if data.amountPaid is not None
+        else money(reservation.amount_paid or 0)
+    )
+    validate_paid(paid, new_total)
+
     reservation.apartment_id = apartment.id
     reservation.guest_name = guest_name
+    # Older frontends omit these fields; do not erase saved contacts.
+    if "guestPhone" in data.model_fields_set:
+        reservation.guest_phone = data.guestPhone
+    if "guestEmail" in data.model_fields_set:
+        reservation.guest_email = data.guestEmail
+    reservation.amount_paid = float(paid)
     reservation.check_in = data.checkIn
     reservation.check_out = data.checkOut
     reservation.nightly_price = nightly_price
-    reservation.total_price = round(nights * nightly_price, 2)
+    reservation.total_price = float(new_total)
 
     db.commit()
     db.refresh(reservation)

@@ -12,6 +12,11 @@ type Reservation = {
   status: 'Confirmed' | 'Cancelled'
   nightlyPrice: number
   totalPrice: number
+  guestPhone: string | null
+  guestEmail: string | null
+  amountPaid: number
+  remainingBalance: number
+  paymentStatus: 'Unpaid' | 'Partial' | 'Paid'
 }
 
 type Guest = {
@@ -27,11 +32,17 @@ function normalizeGuestName(name: string) {
     .toLocaleLowerCase('tr-TR')
 }
 
+function formatMoney(value: number) {
+  return `${value.toLocaleString('tr-TR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })} ₺`
+}
+
 function Guests() {
   const [reservations, setReservations] = useState<Reservation[]>([])
   const [search, setSearch] = useState('')
   const [selectedGuest, setSelectedGuest] = useState<string | null>(null)
-
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
@@ -43,10 +54,9 @@ function Guests() {
         setLoading(true)
         setError('')
 
-        const response = await apiFetch(
-          '/api/reservations',
-          { signal: controller.signal }
-        )
+        const response = await apiFetch('/api/reservations', {
+          signal: controller.signal
+        })
 
         if (!response.ok) {
           throw new Error(
@@ -81,12 +91,12 @@ function Guests() {
     return () => controller.abort()
   }, [])
 
-  // Build guest summaries from reservation records.
+  // Names are used to group reservations until a
+  // dedicated guest ID is implemented.
   const guestMap = new Map<string, Guest>()
 
   reservations.forEach((reservation) => {
     const key = normalizeGuestName(reservation.guestName)
-
     if (!key) return
 
     const existingGuest = guestMap.get(key)
@@ -106,35 +116,89 @@ function Guests() {
     (a, b) => a.name.localeCompare(b.name, 'tr-TR')
   )
 
-  const filteredGuests = guests.filter((guest) =>
-    normalizeGuestName(guest.name).includes(
-      normalizeGuestName(search)
-    )
-  )
+  const filteredGuests = guests.filter((guest) => {
+    const searchable = [
+      guest.name,
+      ...guest.reservations.flatMap((reservation) => [
+        reservation.guestPhone ?? '',
+        reservation.guestEmail ?? ''
+      ])
+    ]
+      .join(' ')
+      .toLocaleLowerCase('tr-TR')
 
-  const confirmedGuests = guests.filter((guest) =>
-    guest.reservations.some(
+    return searchable.includes(
+      search.trim().toLocaleLowerCase('tr-TR')
+    )
+  })
+
+  function confirmedReservations(guest: Guest) {
+    return guest.reservations.filter(
       (reservation) => reservation.status === 'Confirmed'
     )
-  ).length
-
-  const returningGuests = guests.filter((guest) =>
-    guest.reservations.filter(
-      (reservation) => reservation.status === 'Confirmed'
-    ).length > 1
-  ).length
-
-  function getTotalSpent(guest: Guest) {
-    return guest.reservations
-      .filter(
-        (reservation) => reservation.status === 'Confirmed'
-      )
-      .reduce(
-        (total, reservation) =>
-          total + reservation.totalPrice,
-        0
-      )
   }
+
+  function totalBookingValue(guest: Guest) {
+    return confirmedReservations(guest).reduce(
+      (total, reservation) => total + reservation.totalPrice,
+      0
+    )
+  }
+
+  function totalPaid(guest: Guest) {
+    return confirmedReservations(guest).reduce(
+      (total, reservation) =>
+        total + (reservation.amountPaid ?? 0),
+      0
+    )
+  }
+
+  function totalBalance(guest: Guest) {
+    return confirmedReservations(guest).reduce(
+      (total, reservation) =>
+        total +
+        (reservation.remainingBalance ??
+          Math.max(
+            0,
+            reservation.totalPrice - (reservation.amountPaid ?? 0)
+          )),
+      0
+    )
+  }
+
+  function latestContact(guest: Guest) {
+    const sorted = [...guest.reservations].sort(
+      (a, b) => b.checkIn.localeCompare(a.checkIn)
+    )
+
+    return {
+      phone:
+        sorted.find((item) => item.guestPhone)?.guestPhone ?? '',
+      email:
+        sorted.find((item) => item.guestEmail)?.guestEmail ?? ''
+    }
+  }
+
+  const confirmedGuests = guests.filter(
+    (guest) => confirmedReservations(guest).length > 0
+  ).length
+
+  const returningGuests = guests.filter(
+    (guest) => confirmedReservations(guest).length > 1
+  ).length
+
+  const totalReceived = reservations
+    .filter((reservation) => reservation.status === 'Confirmed')
+    .reduce(
+      (total, reservation) =>
+        total + (reservation.amountPaid ?? 0),
+      0
+    )
+
+  const totalOutstanding = guests.reduce(
+    (total, guest) => total + totalBalance(guest),
+    0
+  )
 
   const selectedGuestData = guests.find(
     (guest) => guest.key === selectedGuest
@@ -145,8 +209,8 @@ function Guests() {
       <h1>Guest Management</h1>
 
       <p>
-        View guest summaries and reservation history
-        from PostgreSQL.
+        View guest contacts, payment summaries and reservation
+        history from PostgreSQL.
       </p>
 
       {loading && (
@@ -158,10 +222,7 @@ function Guests() {
       {error && (
         <p
           role="alert"
-          style={{
-            color: '#dc2626',
-            marginTop: '20px'
-          }}
+          style={{ color: '#dc2626', marginTop: '20px' }}
         >
           {error}
         </p>
@@ -196,13 +257,44 @@ function Guests() {
           </div>
 
           <section className="apartment-form-section">
+            <h2>Payment Summary</h2>
+
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: '28px'
+              }}
+            >
+              <div>
+                <p>Total Recorded Payments</p>
+                <h3 style={{ color: '#15803d' }}>
+                  {formatMoney(totalReceived)}
+                </h3>
+              </div>
+
+              <div>
+                <p>Total Outstanding Balance</p>
+                <h3 style={{ color: '#b45309' }}>
+                  {formatMoney(totalOutstanding)}
+                </h3>
+              </div>
+            </div>
+
+            <p className="muted-text">
+              Based on confirmed reservations only.
+              Recorded payments are not bank-verified.
+            </p>
+          </section>
+
+          <section className="apartment-form-section">
             <h2>Search Guests</h2>
 
             <div className="apartment-form">
               <input
                 type="text"
-                placeholder="Search by guest name..."
-                aria-label="Search by guest name"
+                placeholder="Search by name, phone or email..."
+                aria-label="Search guests"
                 value={search}
                 onChange={(event) =>
                   setSearch(event.target.value)
@@ -213,47 +305,55 @@ function Guests() {
 
           <section className="reservation-section">
             <div className="section-heading">
-              <h2>
-                All Guests ({filteredGuests.length})
-              </h2>
+              <h2>All Guests ({filteredGuests.length})</h2>
             </div>
 
             <div className="table-wrapper">
               <table className="reservation-table">
                 <thead>
                   <tr>
-                    <th>Guest Name</th>
+                    <th>Guest</th>
+                    <th>Phone</th>
+                    <th>Email</th>
                     <th>Reservations</th>
                     <th>Confirmed</th>
                     <th>Cancelled</th>
                     <th>Booking Value</th>
+                    <th>Paid</th>
+                    <th>Balance</th>
                     <th>Action</th>
                   </tr>
                 </thead>
 
                 <tbody>
                   {filteredGuests.map((guest) => {
-                    const confirmed = guest.reservations.filter(
-                      (item) => item.status === 'Confirmed'
-                    ).length
+                    const confirmed =
+                      confirmedReservations(guest).length
 
-                    const cancelled = guest.reservations.filter(
-                      (item) => item.status === 'Cancelled'
-                    ).length
+                    const cancelled =
+                      guest.reservations.filter(
+                        (item) => item.status === 'Cancelled'
+                      ).length
+
+                    const contact = latestContact(guest)
 
                     return (
                       <tr key={guest.key}>
                         <td>{guest.name}</td>
+                        <td>{contact.phone || '—'}</td>
+                        <td>{contact.email || '—'}</td>
                         <td>{guest.reservations.length}</td>
                         <td>{confirmed}</td>
                         <td>{cancelled}</td>
-
                         <td>
-                          {getTotalSpent(guest).toLocaleString(
-                            'tr-TR'
-                          )} ₺
+                          {formatMoney(totalBookingValue(guest))}
                         </td>
-
+                        <td>
+                          {formatMoney(totalPaid(guest))}
+                        </td>
+                        <td>
+                          {formatMoney(totalBalance(guest))}
+                        </td>
                         <td>
                           <button
                             type="button"
@@ -309,8 +409,13 @@ function Guests() {
                     <tr>
                       <th>Check-in</th>
                       <th>Check-out</th>
-                      <th>Total Price</th>
-                      <th>Status</th>
+                      <th>Phone</th>
+                      <th>Email</th>
+                      <th>Total</th>
+                      <th>Paid</th>
+                      <th>Balance</th>
+                      <th>Payment</th>
+                      <th>Reservation</th>
                     </tr>
                   </thead>
 
@@ -324,13 +429,22 @@ function Guests() {
                         <tr key={reservation.id}>
                           <td>{reservation.checkIn}</td>
                           <td>{reservation.checkOut}</td>
-
+                          <td>{reservation.guestPhone || '—'}</td>
+                          <td>{reservation.guestEmail || '—'}</td>
                           <td>
-                            {reservation.totalPrice.toLocaleString(
-                              'tr-TR'
-                            )} ₺
+                            {formatMoney(reservation.totalPrice)}
                           </td>
-
+                          <td>
+                            {formatMoney(reservation.amountPaid ?? 0)}
+                          </td>
+                          <td>
+                            {formatMoney(
+                              reservation.remainingBalance ?? 0
+                            )}
+                          </td>
+                          <td>
+                            {reservation.paymentStatus ?? 'Unpaid'}
+                          </td>
                           <td>
                             <span
                               className={`status-badge ${

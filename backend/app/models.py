@@ -76,6 +76,19 @@ class Reservation(Base):
         nullable=False,
     )
 
+    # New guest contact fields
+    guest_phone: Mapped[str | None] = mapped_column(
+        String(30),
+        nullable=True,
+        default=None,
+    )
+
+    guest_email: Mapped[str | None] = mapped_column(
+        String(254),
+        nullable=True,
+        default=None,
+    )
+
     check_in: Mapped[date] = mapped_column(
         Date,
         nullable=False,
@@ -100,6 +113,14 @@ class Reservation(Base):
     total_price: Mapped[float] = mapped_column(
         Numeric(12, 2, asdecimal=False),
         nullable=False,
+    )
+
+    # New payment tracking field
+    amount_paid: Mapped[float] = mapped_column(
+        Numeric(12, 2, asdecimal=False),
+        nullable=False,
+        default=0,
+        server_default="0",
     )
 
 

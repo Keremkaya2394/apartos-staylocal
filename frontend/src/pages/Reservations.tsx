@@ -21,6 +21,11 @@ type Reservation = {
   status: 'Confirmed' | 'Cancelled'
   nightlyPrice: number
   totalPrice: number
+  guestPhone: string | null
+  guestEmail: string | null
+  amountPaid: number
+  remainingBalance: number
+  paymentStatus: 'Unpaid' | 'Partial' | 'Paid'
 }
 
 function getNights(checkIn: string, checkOut: string) {
@@ -36,6 +41,13 @@ function getNights(checkIn: string, checkOut: string) {
   return Math.round((end - start) / 86400000)
 }
 
+function formatMoney(value: number) {
+  return `${value.toLocaleString('tr-TR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })} ₺`
+}
+
 async function getApiError(response: Response): Promise<string> {
   try {
     const data = await response.json()
@@ -44,7 +56,7 @@ async function getApiError(response: Response): Promise<string> {
       return data.detail
     }
   } catch {
-    // The backend may return a non-JSON response.
+    // The response may not be JSON.
   }
 
   return `Request failed (${response.status})`
@@ -62,8 +74,11 @@ function Reservations() {
 
   const [apartmentId, setApartmentId] = useState('')
   const [guestName, setGuestName] = useState('')
+  const [guestPhone, setGuestPhone] = useState('')
+  const [guestEmail, setGuestEmail] = useState('')
   const [checkIn, setCheckIn] = useState('')
   const [checkOut, setCheckOut] = useState('')
+  const [amountPaid, setAmountPaid] = useState('0')
 
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -129,15 +144,28 @@ function Reservations() {
   )
 
   const nights = Math.max(0, getNights(checkIn, checkOut))
-
   const totalPrice = nights * (selectedApartment?.price ?? 0)
+  const paidValue = Number(amountPaid)
+
+  const validPaidValue =
+    amountPaid.trim() !== '' &&
+    Number.isFinite(paidValue) &&
+    paidValue >= 0
+
+  const remainingBalance = Math.max(
+    0,
+    totalPrice - (validPaidValue ? paidValue : 0)
+  )
 
   function resetForm() {
     setEditingId(null)
     setApartmentId('')
     setGuestName('')
+    setGuestPhone('')
+    setGuestEmail('')
     setCheckIn('')
     setCheckOut('')
+    setAmountPaid('0')
   }
 
   function editReservation(reservation: Reservation) {
@@ -146,8 +174,11 @@ function Reservations() {
     setEditingId(reservation.id)
     setApartmentId(String(reservation.apartmentId))
     setGuestName(reservation.guestName)
+    setGuestPhone(reservation.guestPhone ?? '')
+    setGuestEmail(reservation.guestEmail ?? '')
     setCheckIn(reservation.checkIn)
     setCheckOut(reservation.checkOut)
+    setAmountPaid(String(reservation.amountPaid ?? 0))
 
     setError('')
     setMessage('')
@@ -172,7 +203,7 @@ function Reservations() {
     }
 
     if (!guestName.trim() || !checkIn || !checkOut) {
-      setError('Please complete all fields.')
+      setError('Please complete all required fields.')
       return
     }
 
@@ -181,7 +212,17 @@ function Reservations() {
       return
     }
 
-    // The current reservation must not conflict with itself.
+    if (
+      !validPaidValue ||
+      paidValue > totalPrice ||
+      !/^\d+(\.\d{1,2})?$/.test(amountPaid.trim())
+    ) {
+      setError(
+        'Amount paid must be between zero and the total price, with at most two decimal places.'
+      )
+      return
+    }
+
     const hasConflict = reservations.some(
       (reservation) =>
         reservation.id !== editingId &&
@@ -215,8 +256,11 @@ function Reservations() {
         body: JSON.stringify({
           apartmentId: selectedApartment.id,
           guestName: guestName.trim(),
+          guestPhone: guestPhone.trim() || null,
+          guestEmail: guestEmail.trim() || null,
           checkIn,
-          checkOut
+          checkOut,
+          amountPaid: paidValue
         })
       })
 
@@ -273,9 +317,7 @@ function Reservations() {
 
       const response = await apiFetch(
         `/api/reservations/${id}/cancel`,
-        {
-          method: 'PATCH'
-        }
+        { method: 'PATCH' }
       )
 
       if (!response.ok) {
@@ -316,12 +358,19 @@ function Reservations() {
     )
   }
 
+  function paymentColor(status: Reservation['paymentStatus']) {
+    if (status === 'Paid') return '#15803d'
+    if (status === 'Partial') return '#b45309'
+    return '#dc2626'
+  }
+
   return (
     <div className="reservations-page">
       <h1>Reservation Management</h1>
 
       <p>
-        Create, edit and manage reservations stored in PostgreSQL.
+        Manage reservations, guest contacts and payment tracking
+        with PostgreSQL.
       </p>
 
       <section className="apartment-form-section">
@@ -369,9 +418,32 @@ function Reservations() {
             required
           />
 
+          <input
+            type="tel"
+            placeholder="Guest Phone (optional)"
+            aria-label="Guest Phone"
+            value={guestPhone}
+            maxLength={30}
+            onChange={(event) =>
+              setGuestPhone(event.target.value)
+            }
+            disabled={saving}
+          />
+
+          <input
+            type="email"
+            placeholder="Guest Email (optional)"
+            aria-label="Guest Email"
+            value={guestEmail}
+            maxLength={254}
+            onChange={(event) =>
+              setGuestEmail(event.target.value)
+            }
+            disabled={saving}
+          />
+
           <label>
             Check-in Date
-
             <input
               type="date"
               value={checkIn}
@@ -385,7 +457,6 @@ function Reservations() {
 
           <label>
             Check-out Date
-
             <input
               type="date"
               value={checkOut}
@@ -398,18 +469,41 @@ function Reservations() {
             />
           </label>
 
+          <label>
+            Amount Paid (TRY)
+            <input
+              type="number"
+              value={amountPaid}
+              min="0"
+              max={totalPrice}
+              step="0.01"
+              onChange={(event) =>
+                setAmountPaid(event.target.value)
+              }
+              disabled={saving}
+              required
+            />
+          </label>
+
           {selectedApartment && (
             <div className="stat-card">
               <p>
-                Nightly Price:{' '}
-                {selectedApartment.price.toLocaleString('tr-TR')} ₺
+                Nightly Price: {formatMoney(selectedApartment.price)}
               </p>
-
               <p>Total Nights: {nights}</p>
-
-              <strong>
-                Total Price: {totalPrice.toLocaleString('tr-TR')} ₺
-              </strong>
+              <p>
+                Total Price: <strong>{formatMoney(totalPrice)}</strong>
+              </p>
+              <p>
+                Amount Paid:{' '}
+                <strong>
+                  {formatMoney(validPaidValue ? paidValue : 0)}
+                </strong>
+              </p>
+              <p>
+                Remaining Balance:{' '}
+                <strong>{formatMoney(remainingBalance)}</strong>
+              </p>
             </div>
           )}
 
@@ -437,13 +531,6 @@ function Reservations() {
                 resetForm()
                 setError('')
                 setMessage('')
-              }}
-              style={{
-                padding: '10px 16px',
-                border: '1px solid #cbd5e1',
-                borderRadius: '8px',
-                background: '#f1f5f9',
-                cursor: 'pointer'
               }}
             >
               Cancel Editing
@@ -478,12 +565,16 @@ function Reservations() {
             <thead>
               <tr>
                 <th>Guest</th>
+                <th>Contact</th>
                 <th>Apartment</th>
                 <th>Check-in</th>
                 <th>Check-out</th>
                 <th>Nights</th>
-                <th>Total Price</th>
-                <th>Status</th>
+                <th>Total</th>
+                <th>Paid</th>
+                <th>Balance</th>
+                <th>Payment Status</th>
+                <th>Reservation</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -492,6 +583,21 @@ function Reservations() {
               {reservations.map((reservation) => (
                 <tr key={reservation.id}>
                   <td>{reservation.guestName}</td>
+
+                  <td>
+                    <div style={{ minWidth: '140px' }}>
+                      <div>{reservation.guestPhone || '—'}</div>
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          color: '#64748b',
+                          overflowWrap: 'anywhere'
+                        }}
+                      >
+                        {reservation.guestEmail || '—'}
+                      </div>
+                    </div>
+                  </td>
 
                   <td>
                     {getApartmentName(reservation.apartmentId)}
@@ -507,10 +613,31 @@ function Reservations() {
                     )}
                   </td>
 
+                  <td>{formatMoney(reservation.totalPrice)}</td>
                   <td>
-                    {reservation.totalPrice.toLocaleString(
-                      'tr-TR'
-                    )} ₺
+                    {formatMoney(reservation.amountPaid ?? 0)}
+                  </td>
+                  <td>
+                    {formatMoney(
+                      reservation.remainingBalance ??
+                      Math.max(
+                        0,
+                        reservation.totalPrice -
+                          (reservation.amountPaid ?? 0)
+                      )
+                    )}
+                  </td>
+
+                  <td>
+                    <strong
+                      style={{
+                        color: paymentColor(
+                          reservation.paymentStatus ?? 'Unpaid'
+                        )
+                      }}
+                    >
+                      {reservation.paymentStatus ?? 'Unpaid'}
+                    </strong>
                   </td>
 
                   <td>

@@ -1,6 +1,8 @@
 
 import { useEffect, useState } from 'react'
+
 import StatCard from '../components/StatCard'
+import { apiFetch } from '../lib/api'
 
 type Apartment = {
   id: number
@@ -19,12 +21,12 @@ type Reservation = {
   status: 'Confirmed' | 'Cancelled'
   nightlyPrice: number
   totalPrice: number
+  guestPhone: string | null
+  guestEmail: string | null
+  amountPaid: number
+  remainingBalance: number
+  paymentStatus: 'Unpaid' | 'Partial' | 'Paid'
 }
-
-const API_URL = (
-  import.meta.env.VITE_API_URL ||
-  'http://127.0.0.1:8001'
-).replace(/\/$/, '')
 
 const months = [
   'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
@@ -33,7 +35,7 @@ const months = [
 
 function formatMoney(value: number) {
   return `${value.toLocaleString('tr-TR', {
-    minimumFractionDigits: 0,
+    minimumFractionDigits: 2,
     maximumFractionDigits: 2
   })} ₺`
 }
@@ -59,10 +61,10 @@ function Revenue() {
 
         const [apartmentsResponse, reservationsResponse] =
           await Promise.all([
-            fetch(`${API_URL}/api/apartments`, {
+            apiFetch('/api/apartments', {
               signal: controller.signal
             }),
-            fetch(`${API_URL}/api/reservations`, {
+            apiFetch('/api/reservations', {
               signal: controller.signal
             })
           ])
@@ -95,8 +97,9 @@ function Revenue() {
         console.error('Revenue API error:', err)
 
         setError(
-          'Could not load revenue data from PostgreSQL. ' +
-          'Please check the FastAPI connection.'
+          err instanceof Error
+            ? `Could not load revenue data: ${err.message}`
+            : 'Could not load revenue data from PostgreSQL.'
         )
       } finally {
         if (!controller.signal.aborted) {
@@ -110,23 +113,55 @@ function Revenue() {
     return () => controller.abort()
   }, [])
 
-  // Only confirmed reservations count as booking value.
+  function validMoney(value: number | undefined) {
+    return typeof value === 'number' &&
+      Number.isFinite(value) &&
+      value >= 0
+  }
+
+  // Include confirmed reservations only.
   const confirmed = reservations.filter(
     (reservation) => reservation.status === 'Confirmed'
   )
 
-  // Ignore records without a valid non-negative price.
   const priced = confirmed.filter(
-    (reservation) =>
-      typeof reservation.totalPrice === 'number' &&
-      Number.isFinite(reservation.totalPrice) &&
-      reservation.totalPrice >= 0
+    (reservation) => validMoney(reservation.totalPrice)
   )
 
-  const totalRevenue = priced.reduce(
+  function getPaid(reservation: Reservation) {
+    return validMoney(reservation.amountPaid)
+      ? reservation.amountPaid
+      : 0
+  }
+
+  function getBalance(reservation: Reservation) {
+    return Math.max(
+      0,
+      reservation.totalPrice - getPaid(reservation)
+    )
+  }
+
+  const totalBookingValue = priced.reduce(
     (total, reservation) => total + reservation.totalPrice,
     0
   )
+
+  const totalReceived = priced.reduce(
+    (total, reservation) => total + getPaid(reservation),
+    0
+  )
+
+  const totalOutstanding = priced.reduce(
+    (total, reservation) => total + getBalance(reservation),
+    0
+  )
+
+  const collectionRate = totalBookingValue > 0
+    ? Math.min(
+        100,
+        Math.round((totalReceived / totalBookingValue) * 100)
+      )
+    : 0
 
   const now = new Date()
 
@@ -135,17 +170,18 @@ function Revenue() {
     String(now.getMonth() + 1).padStart(2, '0')
   ].join('-')
 
-  const monthlyRevenue = priced
-    .filter((reservation) =>
-      reservation.checkIn.startsWith(currentMonth)
+  const monthlyBookingValue = priced
+    .filter(
+      (reservation) =>
+        reservation.checkIn.startsWith(currentMonth)
     )
     .reduce(
       (total, reservation) => total + reservation.totalPrice,
       0
     )
 
-  const averageRevenue = priced.length > 0
-    ? totalRevenue / priced.length
+  const averageBookingValue = priced.length > 0
+    ? totalBookingValue / priced.length
     : 0
 
   const cancelledReservations = reservations.filter(
@@ -154,40 +190,67 @@ function Revenue() {
 
   const cancelledBookingValue = cancelledReservations.reduce(
     (total, reservation) =>
-      total + (
-        Number.isFinite(reservation.totalPrice)
-          ? reservation.totalPrice
-          : 0
-      ),
+      total +
+      (validMoney(reservation.totalPrice)
+        ? reservation.totalPrice
+        : 0),
     0
   )
 
-  // Group booking values by check-in month.
+  const cancelledRecordedPayments = cancelledReservations.reduce(
+    (total, reservation) =>
+      total + getPaid(reservation),
+    0
+  )
+
+  const paidCount = priced.filter(
+    (reservation) => getBalance(reservation) === 0
+  ).length
+
+  const partialCount = priced.filter(
+    (reservation) =>
+      getPaid(reservation) > 0 &&
+      getBalance(reservation) > 0
+  ).length
+
+  const unpaidCount = priced.filter(
+    (reservation) => getPaid(reservation) === 0
+  ).length
+
+  // Bookings are grouped by check-in month.
+  // Recorded payments are NOT grouped by actual payment date,
+  // because the current database does not store payment dates.
   const monthlyData = months.map((month, index) => {
     const monthKey = [
       selectedYear,
       String(index + 1).padStart(2, '0')
     ].join('-')
 
-    const amount = priced
-      .filter((reservation) =>
+    const matching = priced.filter(
+      (reservation) =>
         reservation.checkIn.startsWith(monthKey)
-      )
-      .reduce(
+    )
+
+    return {
+      month,
+      booking: matching.reduce(
         (total, reservation) =>
           total + reservation.totalPrice,
         0
+      ),
+      paid: matching.reduce(
+        (total, reservation) =>
+          total + getPaid(reservation),
+        0
       )
-
-    return { month, amount }
+    }
   })
 
   const maxRevenue = Math.max(
     1,
-    ...monthlyData.map((item) => item.amount)
+    ...monthlyData.map((item) => item.booking)
   )
 
-  // Include all registered apartments and reservations.
   const apartmentIds = [
     ...new Set([
       ...apartments.map((item) => item.id),
@@ -197,7 +260,7 @@ function Revenue() {
 
   const apartmentRevenue = apartmentIds
     .map((id) => {
-      const apartmentReservations = priced.filter(
+      const matching = priced.filter(
         (reservation) => reservation.apartmentId === id
       )
 
@@ -206,41 +269,45 @@ function Revenue() {
         name:
           apartments.find((item) => item.id === id)?.name ??
           `Deleted Apartment (${id})`,
-        count: apartmentReservations.length,
-        revenue: apartmentReservations.reduce(
+        count: matching.length,
+        booking: matching.reduce(
           (total, reservation) =>
             total + reservation.totalPrice,
+          0
+        ),
+        paid: matching.reduce(
+          (total, reservation) =>
+            total + getPaid(reservation),
+          0
+        ),
+        balance: matching.reduce(
+          (total, reservation) =>
+            total + getBalance(reservation),
           0
         )
       }
     })
-    .sort((a, b) => b.revenue - a.revenue)
+    .sort((a, b) => b.booking - a.booking)
 
   return (
     <div className="revenue-page">
       <h1>Revenue Overview</h1>
 
       <p>
-        Track confirmed booking value and apartment performance
-        using PostgreSQL data.
+        Monitor confirmed bookings, recorded payments and
+        outstanding balances using PostgreSQL data.
       </p>
 
       {loading && (
-        <p
-          role="status"
-          style={{ marginTop: '20px' }}
-        >
-          Loading booking data from PostgreSQL...
+        <p role="status" style={{ marginTop: '20px' }}>
+          Loading financial data from PostgreSQL...
         </p>
       )}
 
       {error && (
         <p
           role="alert"
-          style={{
-            color: '#dc2626',
-            marginTop: '20px'
-          }}
+          style={{ color: '#dc2626', marginTop: '20px' }}
         >
           {error}
         </p>
@@ -251,34 +318,99 @@ function Revenue() {
           <div className="stats">
             <StatCard
               title="Total Booking Value"
-              value={formatMoney(totalRevenue)}
+              value={formatMoney(totalBookingValue)}
               icon="💰"
             />
 
             <StatCard
-              title="This Month"
-              value={formatMoney(monthlyRevenue)}
-              icon="📅"
-            />
-
-            <StatCard
-              title="Confirmed Reservations"
-              value={confirmed.length}
+              title="Recorded Payments"
+              value={formatMoney(totalReceived)}
               icon="✅"
             />
 
             <StatCard
-              title="Average Booking Value"
-              value={formatMoney(averageRevenue)}
+              title="Outstanding Balance"
+              value={formatMoney(totalOutstanding)}
+              icon="📋"
+            />
+
+            <StatCard
+              title="Collection Rate"
+              value={`${collectionRate}%`}
               icon="📊"
             />
           </div>
 
+          <section className="apartment-form-section">
+            <h2>Payment Overview</h2>
+
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '20px',
+                marginBottom: '15px'
+              }}
+            >
+              <div>
+                <p>Total Recorded Payments</p>
+                <h3 style={{ color: '#15803d' }}>
+                  {formatMoney(totalReceived)}
+                </h3>
+              </div>
+
+              <div>
+                <p>Outstanding Balance</p>
+                <h3 style={{ color: '#b45309' }}>
+                  {formatMoney(totalOutstanding)}
+                </h3>
+              </div>
+
+              <div>
+                <p>Collection Rate</p>
+                <h3>{collectionRate}%</h3>
+              </div>
+            </div>
+
+            <div
+              style={{
+                width: '100%',
+                height: '13px',
+                borderRadius: '8px',
+                background: '#e2e8f0',
+                overflow: 'hidden'
+              }}
+            >
+              <div
+                style={{
+                  width: `${collectionRate}%`,
+                  height: '100%',
+                  background: '#16a34a',
+                  borderRadius: '8px'
+                }}
+              />
+            </div>
+
+            <p style={{ marginTop: '15px' }}>
+              Paid: <strong>{paidCount}</strong>
+              {' • '}
+              Partial: <strong>{partialCount}</strong>
+              {' • '}
+              Unpaid: <strong>{unpaidCount}</strong>
+            </p>
+
+            <p className="muted-text">
+              Payment totals are manually recorded and have
+              not been verified against bank transactions.
+            </p>
+          </section>
+
           {confirmed.length > priced.length && (
             <p style={{ color: '#92400e' }}>
-              {confirmed.length - priced.length} reservation(s)
-              have no valid recorded price and are excluded
-              from booking value totals.
+              {confirmed.length - priced.length} confirmed
+              reservation(s) have invalid prices and are
+              excluded from financial totals.
             </p>
           )}
 
@@ -333,7 +465,11 @@ function Revenue() {
                 {monthlyData.map((item) => (
                   <div
                     key={item.month}
-                    title={`${item.month}: ${formatMoney(item.amount)}`}
+                    title={`${item.month}: Bookings ${formatMoney(
+                      item.booking
+                    )}, Recorded payments ${formatMoney(
+                      item.paid
+                    )}`}
                     style={{
                       flex: 1,
                       height: '100%',
@@ -346,19 +482,20 @@ function Revenue() {
                   >
                     <span
                       style={{
-                        fontSize: '10px'
+                        fontSize: '10px',
+                        whiteSpace: 'nowrap'
                       }}
                     >
-                      {item.amount.toLocaleString('tr-TR')}
+                      {item.booking.toLocaleString('tr-TR')}
                     </span>
 
                     <div
                       style={{
                         height: `${
-                          (item.amount / maxRevenue) * 75
+                          (item.booking / maxRevenue) * 75
                         }%`,
                         minHeight:
-                          item.amount > 0 ? '4px' : '0',
+                          item.booking > 0 ? '4px' : '0',
                         width: '100%',
                         background: '#2563eb',
                         borderRadius: '6px 6px 0 0'
@@ -379,9 +516,18 @@ function Revenue() {
             </div>
 
             <p>
-              Booking values grouped by check-in month.
-              These are confirmed reservation amounts,
-              not verified payments received.
+              <strong>This Month:</strong>{' '}
+              {formatMoney(monthlyBookingValue)}
+            </p>
+
+            <p>
+              <strong>Average Booking Value:</strong>{' '}
+              {formatMoney(averageBookingValue)}
+            </p>
+
+            <p className="muted-text">
+              Booking values are grouped by check-in month.
+              Actual payment dates are not yet recorded.
             </p>
           </section>
 
@@ -395,8 +541,10 @@ function Revenue() {
                 <thead>
                   <tr>
                     <th>Apartment</th>
-                    <th>Priced Reservations</th>
-                    <th>Total Booking Value</th>
+                    <th>Confirmed Bookings</th>
+                    <th>Booking Value</th>
+                    <th>Recorded Payments</th>
+                    <th>Outstanding</th>
                   </tr>
                 </thead>
 
@@ -405,7 +553,15 @@ function Revenue() {
                     <tr key={apartment.id}>
                       <td>{apartment.name}</td>
                       <td>{apartment.count}</td>
-                      <td>{formatMoney(apartment.revenue)}</td>
+                      <td>
+                        {formatMoney(apartment.booking)}
+                      </td>
+                      <td>
+                        {formatMoney(apartment.paid)}
+                      </td>
+                      <td>
+                        {formatMoney(apartment.balance)}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -434,9 +590,18 @@ function Revenue() {
               </strong>
             </p>
 
+            <p>
+              Recorded Payments on Cancelled Bookings:{' '}
+              <strong>
+                {formatMoney(cancelledRecordedPayments)}
+              </strong>
+            </p>
+
             <p className="muted-text">
-              Cancelled booking amounts are excluded
-              from confirmed booking totals.
+              Cancelled bookings are excluded from
+              confirmed-booking totals. Any recorded payments
+              on cancelled bookings are shown separately;
+              refunds are not tracked yet.
             </p>
           </section>
         </>
@@ -446,3 +611,4 @@ function Revenue() {
 }
 
 export default Revenue
+
