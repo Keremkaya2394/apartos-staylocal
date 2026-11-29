@@ -2,10 +2,14 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 
+import { apiFetch } from '../lib/api'
+
 type Apartment = {
   id: number
   name: string
+  location: string
   price: number
+  capacity: number
 }
 
 type Reservation = {
@@ -15,17 +19,8 @@ type Reservation = {
   checkIn: string
   checkOut: string
   status: 'Confirmed' | 'Cancelled'
-  nightlyPrice?: number
-  totalPrice?: number
-}
-
-function loadData<T>(key: string, fallback: T): T {
-  try {
-    const saved = localStorage.getItem(key)
-    return saved ? JSON.parse(saved) as T : fallback
-  } catch {
-    return fallback
-  }
+  nightlyPrice: number
+  totalPrice: number
 }
 
 function getNights(checkIn: string, checkOut: string) {
@@ -34,44 +29,115 @@ function getNights(checkIn: string, checkOut: string) {
   )
 }
 
-function Reservations() {
-  const [apartments] = useState(() =>
-    loadData<Apartment[]>('apartos-apartments', [
-      { id: 1, name: 'Sea View Apartment', price: 2500 },
-      { id: 2, name: 'Garden Suite', price: 3200 }
-    ])
-  )
+async function getApiError(response: Response) {
+  try {
+    const data = await response.json()
 
-  const [reservations, setReservations] = useState(() =>
-    loadData<Reservation[]>('apartos-reservations', [])
-  )
+    if (typeof data.detail === 'string') {
+      return data.detail
+    }
+  } catch {
+    // The response might not contain JSON.
+  }
+
+  return `Request failed (${response.status})`
+}
+
+function Reservations() {
+  const [apartments, setApartments] = useState<Apartment[]>([])
+  const [reservations, setReservations] = useState<Reservation[]>([])
+
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [cancellingId, setCancellingId] = useState<string | null>(null)
 
   const [apartmentId, setApartmentId] = useState('')
   const [guestName, setGuestName] = useState('')
   const [checkIn, setCheckIn] = useState('')
   const [checkOut, setCheckOut] = useState('')
+
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    const controller = new AbortController()
+
+    async function loadData() {
+      try {
+        setLoading(true)
+        setError('')
+
+        const [apartmentsResponse, reservationsResponse] =
+          await Promise.all([
+            apiFetch('/api/apartments', {
+              signal: controller.signal
+            }),
+            apiFetch('/api/reservations', {
+              signal: controller.signal
+            })
+          ])
+
+        if (!apartmentsResponse.ok) {
+          throw new Error(
+            await getApiError(apartmentsResponse)
+          )
+        }
+
+        if (!reservationsResponse.ok) {
+          throw new Error(
+            await getApiError(reservationsResponse)
+          )
+        }
+
+        const apartmentData: Apartment[] =
+          await apartmentsResponse.json()
+
+        const reservationData: Reservation[] =
+          await reservationsResponse.json()
+
+        if (!controller.signal.aborted) {
+          setApartments(apartmentData)
+          setReservations(reservationData)
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setError(
+            err instanceof Error
+              ? `Could not load data: ${err.message}`
+              : 'Could not connect to the backend.'
+          )
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false)
+        }
+      }
+    }
+
+    void loadData()
+
+    return () => controller.abort()
+  }, [])
 
   const selectedApartment = apartments.find(
     (apartment) => apartment.id === Number(apartmentId)
   )
 
-  const nights = checkIn && checkOut
-    ? Math.max(0, getNights(checkIn, checkOut))
-    : 0
+  const nights =
+    checkIn && checkOut
+      ? Math.max(0, getNights(checkIn, checkOut))
+      : 0
 
-  const totalPrice = nights * (selectedApartment?.price ?? 0)
+  const totalPrice =
+    nights * (selectedApartment?.price ?? 0)
 
-  useEffect(() => {
-    localStorage.setItem(
-      'apartos-reservations',
-      JSON.stringify(reservations)
-    )
-  }, [reservations])
-
-  function addReservation(event: FormEvent<HTMLFormElement>) {
+  async function addReservation(
+    event: FormEvent<HTMLFormElement>
+  ) {
     event.preventDefault()
+
+    if (saving || loading) return
+
     setError('')
     setMessage('')
 
@@ -90,14 +156,6 @@ function Reservations() {
       return
     }
 
-    if (
-      !Number.isFinite(selectedApartment.price) ||
-      selectedApartment.price <= 0
-    ) {
-      setError('Invalid apartment price.')
-      return
-    }
-
     const hasConflict = reservations.some(
       (reservation) =>
         reservation.status === 'Confirmed' &&
@@ -107,69 +165,153 @@ function Reservations() {
     )
 
     if (hasConflict) {
-      setError('This apartment is already reserved for these dates.')
+      setError(
+        'This apartment is already reserved for these dates.'
+      )
       return
     }
 
-    const newReservation: Reservation = {
-      id: crypto.randomUUID(),
-      apartmentId: selectedApartment.id,
-      guestName: guestName.trim(),
-      checkIn,
-      checkOut,
-      status: 'Confirmed',
-      nightlyPrice: selectedApartment.price,
-      totalPrice: totalPrice
+    try {
+      setSaving(true)
+
+      const response = await apiFetch(
+        '/api/reservations',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            apartmentId: selectedApartment.id,
+            guestName: guestName.trim(),
+            checkIn,
+            checkOut
+          })
+        }
+      )
+
+      if (!response.ok) {
+        throw new Error(
+          await getApiError(response)
+        )
+      }
+
+      const newReservation: Reservation =
+        await response.json()
+
+      setReservations((current) => [
+        newReservation,
+        ...current
+      ])
+
+      setApartmentId('')
+      setGuestName('')
+      setCheckIn('')
+      setCheckOut('')
+
+      setMessage(
+        'Reservation created successfully!'
+      )
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not create reservation.'
+      )
+    } finally {
+      setSaving(false)
     }
-
-    setReservations((current) => [...current, newReservation])
-
-    setApartmentId('')
-    setGuestName('')
-    setCheckIn('')
-    setCheckOut('')
-    setMessage('Reservation created successfully!')
   }
 
-  function cancelReservation(id: string) {
-    if (!window.confirm('Cancel this reservation?')) return
+  async function cancelReservation(id: string) {
+    if (cancellingId !== null) return
 
-    setReservations((current) =>
-      current.map((reservation) =>
-        reservation.id === id
-          ? { ...reservation, status: 'Cancelled' }
-          : reservation
-      )
-    )
+    if (!window.confirm('Cancel this reservation?')) {
+      return
+    }
 
-    setMessage('Reservation cancelled.')
     setError('')
+    setMessage('')
+
+    try {
+      setCancellingId(id)
+
+      const response = await apiFetch(
+        `/api/reservations/${id}/cancel`,
+        {
+          method: 'PATCH'
+        }
+      )
+
+      if (!response.ok) {
+        throw new Error(
+          await getApiError(response)
+        )
+      }
+
+      const updatedReservation: Reservation =
+        await response.json()
+
+      setReservations((current) =>
+        current.map((reservation) =>
+          reservation.id === id
+            ? updatedReservation
+            : reservation
+        )
+      )
+
+      setMessage(
+        'Reservation cancelled successfully!'
+      )
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not cancel reservation.'
+      )
+    } finally {
+      setCancellingId(null)
+    }
   }
 
   function getApartmentName(id: number) {
-    return apartments.find((item) => item.id === id)?.name
-      ?? 'Deleted Apartment'
+    return (
+      apartments.find((item) => item.id === id)?.name ??
+      'Deleted Apartment'
+    )
   }
 
   return (
     <div className="reservations-page">
       <h1>Reservation Management</h1>
-      <p>Create and manage apartment reservations.</p>
+
+      <p>
+        Create and manage reservations stored in PostgreSQL.
+      </p>
 
       <section className="apartment-form-section">
         <h2>New Reservation</h2>
 
-        <form className="apartment-form" onSubmit={addReservation}>
+        <form
+          className="apartment-form"
+          onSubmit={addReservation}
+        >
           <select
             value={apartmentId}
             aria-label="Select apartment"
-            onChange={(event) => setApartmentId(event.target.value)}
+            onChange={(event) =>
+              setApartmentId(event.target.value)
+            }
+            disabled={loading || saving}
             required
           >
             <option value="">Select Apartment</option>
 
             {apartments.map((apartment) => (
-              <option key={apartment.id} value={apartment.id}>
+              <option
+                key={apartment.id}
+                value={apartment.id}
+              >
                 {apartment.name}
               </option>
             ))}
@@ -178,28 +320,41 @@ function Reservations() {
           <input
             type="text"
             placeholder="Guest Full Name"
+            aria-label="Guest Full Name"
             value={guestName}
-            onChange={(event) => setGuestName(event.target.value)}
+            maxLength={150}
+            onChange={(event) =>
+              setGuestName(event.target.value)
+            }
+            disabled={saving}
             required
           />
 
           <label>
             Check-in Date
+
             <input
               type="date"
               value={checkIn}
-              onChange={(event) => setCheckIn(event.target.value)}
+              onChange={(event) =>
+                setCheckIn(event.target.value)
+              }
+              disabled={saving}
               required
             />
           </label>
 
           <label>
             Check-out Date
+
             <input
               type="date"
               value={checkOut}
               min={checkIn || undefined}
-              onChange={(event) => setCheckOut(event.target.value)}
+              onChange={(event) =>
+                setCheckOut(event.target.value)
+              }
+              disabled={saving}
               required
             />
           </label>
@@ -207,33 +362,65 @@ function Reservations() {
           {selectedApartment && (
             <div className="stat-card">
               <p>
-                Nightly Price: {selectedApartment.price.toLocaleString('tr-TR')} ₺
+                Nightly Price:{' '}
+                {selectedApartment.price.toLocaleString(
+                  'tr-TR'
+                )} ₺
               </p>
+
               <p>Total Nights: {nights}</p>
+
               <strong>
                 {totalPrice.toLocaleString('tr-TR')} ₺
               </strong>
             </div>
           )}
 
-          <button type="submit" disabled={apartments.length === 0}>
-            Create Reservation
+          <button
+            type="submit"
+            disabled={
+              loading ||
+              saving ||
+              apartments.length === 0
+            }
+          >
+            {saving
+              ? 'Saving Reservation...'
+              : 'Create Reservation'}
           </button>
         </form>
 
         {error && (
-          <p role="alert" style={{ color: '#dc2626' }}>{error}</p>
+          <p
+            role="alert"
+            style={{ color: '#dc2626' }}
+          >
+            {error}
+          </p>
         )}
 
         {message && (
-          <p role="status" style={{ color: '#15803d' }}>{message}</p>
+          <p
+            role="status"
+            style={{ color: '#15803d' }}
+          >
+            {message}
+          </p>
         )}
       </section>
 
       <section className="reservation-section">
         <div className="section-heading">
-          <h2>All Reservations ({reservations.length})</h2>
+          <h2>
+            All Reservations ({reservations.length})
+          </h2>
         </div>
+
+        {loading && (
+          <p role="status">
+            Loading reservations...
+          </p>
+        )}
 
         <div className="table-wrapper">
           <table className="reservation-table">
@@ -254,32 +441,54 @@ function Reservations() {
               {reservations.map((reservation) => (
                 <tr key={reservation.id}>
                   <td>{reservation.guestName}</td>
-                  <td>{getApartmentName(reservation.apartmentId)}</td>
+
+                  <td>
+                    {getApartmentName(
+                      reservation.apartmentId
+                    )}
+                  </td>
+
                   <td>{reservation.checkIn}</td>
                   <td>{reservation.checkOut}</td>
+
                   <td>
-                    {getNights(reservation.checkIn, reservation.checkOut)}
+                    {getNights(
+                      reservation.checkIn,
+                      reservation.checkOut
+                    )}
                   </td>
+
                   <td>
-                    {reservation.totalPrice !== undefined
-                      ? `${reservation.totalPrice.toLocaleString('tr-TR')} ₺`
-                      : 'Not recorded'}
+                    {reservation.totalPrice.toLocaleString(
+                      'tr-TR'
+                    )} ₺
                   </td>
+
                   <td>
                     <span
-                      className={`status-badge ${reservation.status.toLowerCase()}`}
+                      className={`status-badge ${
+                        reservation.status.toLowerCase()
+                      }`}
                     >
                       {reservation.status}
                     </span>
                   </td>
+
                   <td>
                     {reservation.status === 'Confirmed' && (
                       <button
                         type="button"
                         className="delete-button"
-                        onClick={() => cancelReservation(reservation.id)}
+                        disabled={cancellingId !== null}
+                        onClick={() =>
+                          void cancelReservation(
+                            reservation.id
+                          )
+                        }
                       >
-                        Cancel
+                        {cancellingId === reservation.id
+                          ? 'Cancelling...'
+                          : 'Cancel'}
                       </button>
                     )}
                   </td>
@@ -288,9 +497,11 @@ function Reservations() {
             </tbody>
           </table>
 
-          {reservations.length === 0 && (
-            <p>No reservations yet.</p>
-          )}
+          {!loading &&
+            reservations.length === 0 &&
+            !error && (
+              <p>No reservations yet.</p>
+            )}
         </div>
       </section>
     </div>
@@ -298,3 +509,5 @@ function Reservations() {
 }
 
 export default Reservations
+
+

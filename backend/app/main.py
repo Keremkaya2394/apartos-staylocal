@@ -1,14 +1,34 @@
-
 from contextlib import asynccontextmanager
+from datetime import date
+from typing import Literal
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+)
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .database import Base, engine, get_db
-from .models import Apartment
+from .models import Apartment, BusinessSettings, Reservation
+from .auth import router as auth_router, require_admin
+
+
+DEFAULT_BUSINESS_SETTINGS = {
+    "businessName": "ApartOS Property",
+    "location": "",
+    "email": "",
+    "phone": "",
+    "checkInTime": "14:00",
+    "checkOutTime": "11:00",
+    "description": "",
+}
 
 
 @asynccontextmanager
@@ -20,7 +40,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ApartOS + StayLocal API",
     description="Apartment management and booking platform",
-    version="1.1.0",
+    version="1.5.0",
     lifespan=lifespan,
 )
 
@@ -38,6 +58,13 @@ app.add_middleware(
 )
 
 
+# Login endpoints remain public; /api/auth/me checks its token.
+app.include_router(auth_router)
+
+# --------------------------------
+# Pydantic schemas
+# --------------------------------
+
 class ApartmentCreate(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     location: str = Field(min_length=1, max_length=200)
@@ -51,11 +78,91 @@ class ApartmentResponse(ApartmentCreate):
     model_config = ConfigDict(from_attributes=True)
 
 
+class ReservationCreate(BaseModel):
+    apartmentId: int = Field(gt=0)
+    guestName: str = Field(min_length=1, max_length=150)
+    checkIn: date
+    checkOut: date
+
+
+class ReservationResponse(BaseModel):
+    id: str
+    apartmentId: int
+    guestName: str
+    checkIn: date
+    checkOut: date
+    status: Literal["Confirmed", "Cancelled"]
+    nightlyPrice: float
+    totalPrice: float
+
+
+class BusinessSettingsSchema(BaseModel):
+    businessName: str = Field(min_length=1, max_length=150)
+    location: str = Field(default="", max_length=200)
+    email: str = Field(default="", max_length=254)
+    phone: str = Field(default="", max_length=30)
+
+    checkInTime: str = Field(
+        default="14:00",
+        pattern=r"^([01]\d|2[0-3]):[0-5]\d$",
+    )
+
+    checkOutTime: str = Field(
+        default="11:00",
+        pattern=r"^([01]\d|2[0-3]):[0-5]\d$",
+    )
+
+    description: str = Field(default="", max_length=5000)
+
+    @field_validator("businessName")
+    @classmethod
+    def validate_business_name(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("Business name cannot be empty.")
+
+        return value
+
+
+def reservation_response(
+    reservation: Reservation,
+) -> ReservationResponse:
+    return ReservationResponse(
+        id=reservation.id,
+        apartmentId=reservation.apartment_id,
+        guestName=reservation.guest_name,
+        checkIn=reservation.check_in,
+        checkOut=reservation.check_out,
+        status=reservation.status,
+        nightlyPrice=reservation.nightly_price,
+        totalPrice=reservation.total_price,
+    )
+
+
+def settings_response(
+    settings: BusinessSettings,
+) -> BusinessSettingsSchema:
+    return BusinessSettingsSchema(
+        businessName=settings.business_name,
+        location=settings.location,
+        email=settings.email,
+        phone=settings.phone,
+        checkInTime=settings.check_in_time,
+        checkOutTime=settings.check_out_time,
+        description=settings.description,
+    )
+
+
+# --------------------------------
+# General endpoints
+# --------------------------------
+
 @app.get("/")
 def root():
     return {
         "message": "Welcome to ApartOS API",
-        "version": "1.1.0",
+        "version": "1.5.0",
         "status": "running",
     }
 
@@ -68,8 +175,13 @@ def health_check():
     }
 
 
+# --------------------------------
+# Apartment endpoints
+# --------------------------------
+
 @app.get(
     "/api/apartments",
+    dependencies=[Depends(require_admin)],
     response_model=list[ApartmentResponse],
 )
 def get_apartments(db: Session = Depends(get_db)):
@@ -80,6 +192,7 @@ def get_apartments(db: Session = Depends(get_db)):
 
 @app.post(
     "/api/apartments",
+    dependencies=[Depends(require_admin)],
     response_model=ApartmentResponse,
     status_code=status.HTTP_201_CREATED,
 )
@@ -98,6 +211,7 @@ def create_apartment(
 
 @app.put(
     "/api/apartments/{apartment_id}",
+    dependencies=[Depends(require_admin)],
     response_model=ApartmentResponse,
 )
 def update_apartment(
@@ -124,6 +238,7 @@ def update_apartment(
 
 @app.delete(
     "/api/apartments/{apartment_id}",
+    dependencies=[Depends(require_admin)],
     status_code=status.HTTP_204_NO_CONTENT,
 )
 def delete_apartment(
@@ -138,11 +253,213 @@ def delete_apartment(
             detail="Apartment not found",
         )
 
-    db.delete(apartment)
+    existing_reservation = db.scalars(
+        select(Reservation).where(
+            Reservation.apartment_id == apartment_id
+        ).limit(1)
+    ).first()
+
+    if existing_reservation is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This apartment has reservation history. "
+                "It cannot be deleted."
+            ),
+        )
+
+    try:
+        db.delete(apartment)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Apartment is referenced by a reservation.",
+        )
+
+
+# --------------------------------
+# Reservation endpoints
+# --------------------------------
+
+@app.get(
+    "/api/reservations",
+    dependencies=[Depends(require_admin)],
+    response_model=list[ReservationResponse],
+)
+def get_reservations(
+    db: Session = Depends(get_db),
+):
+    reservations = db.scalars(
+        select(Reservation).order_by(
+            Reservation.check_in.desc(),
+            Reservation.id,
+        )
+    ).all()
+
+    return [
+        reservation_response(item)
+        for item in reservations
+    ]
+
+
+@app.post(
+    "/api/reservations",
+    dependencies=[Depends(require_admin)],
+    response_model=ReservationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_reservation(
+    data: ReservationCreate,
+    db: Session = Depends(get_db),
+):
+    guest_name = data.guestName.strip()
+
+    if not guest_name:
+        raise HTTPException(
+            status_code=422,
+            detail="Guest name cannot be empty.",
+        )
+
+    if data.checkOut <= data.checkIn:
+        raise HTTPException(
+            status_code=422,
+            detail="Check-out must be after check-in.",
+        )
+
+    # Serialize concurrent bookings for one apartment.
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(:apartment_id)"),
+        {"apartment_id": data.apartmentId},
+    )
+
+    apartment = db.get(Apartment, data.apartmentId)
+
+    if apartment is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Apartment not found.",
+        )
+
+    conflict = db.scalars(
+        select(Reservation).where(
+            Reservation.apartment_id == data.apartmentId,
+            Reservation.status == "Confirmed",
+            Reservation.check_in < data.checkOut,
+            Reservation.check_out > data.checkIn,
+        ).limit(1)
+    ).first()
+
+    if conflict is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This apartment is already reserved "
+                "for the selected dates."
+            ),
+        )
+
+    nights = (data.checkOut - data.checkIn).days
+    nightly_price = round(apartment.price, 2)
+    total_price = round(nights * nightly_price, 2)
+
+    reservation = Reservation(
+        id=str(uuid4()),
+        apartment_id=apartment.id,
+        guest_name=guest_name,
+        check_in=data.checkIn,
+        check_out=data.checkOut,
+        status="Confirmed",
+        nightly_price=nightly_price,
+        total_price=total_price,
+    )
+
+    db.add(reservation)
     db.commit()
+    db.refresh(reservation)
+
+    return reservation_response(reservation)
 
 
-@app.get("/api/reservations")
-def get_reservations():
-    return []
+@app.patch(
+    "/api/reservations/{reservation_id}/cancel",
+    dependencies=[Depends(require_admin)],
+    response_model=ReservationResponse,
+)
+def cancel_reservation(
+    reservation_id: str,
+    db: Session = Depends(get_db),
+):
+    reservation = db.get(Reservation, reservation_id)
 
+    if reservation is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Reservation not found.",
+        )
+
+    if reservation.status == "Cancelled":
+        return reservation_response(reservation)
+
+    reservation.status = "Cancelled"
+    db.commit()
+    db.refresh(reservation)
+
+    return reservation_response(reservation)
+
+
+# --------------------------------
+# Business settings endpoints
+# --------------------------------
+
+@app.get(
+    "/api/settings",
+    dependencies=[Depends(require_admin)],
+    response_model=BusinessSettingsSchema,
+)
+def get_settings(
+    db: Session = Depends(get_db),
+):
+    settings = db.get(BusinessSettings, 1)
+
+    if settings is None:
+        return BusinessSettingsSchema(
+            **DEFAULT_BUSINESS_SETTINGS
+        )
+
+    return settings_response(settings)
+
+
+@app.put(
+    "/api/settings",
+    dependencies=[Depends(require_admin)],
+    response_model=BusinessSettingsSchema,
+)
+def save_settings(
+    data: BusinessSettingsSchema,
+    db: Session = Depends(get_db),
+):
+    # Lock the singleton settings row/key.
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(987654321)"),
+    )
+
+    settings = db.get(BusinessSettings, 1)
+
+    if settings is None:
+        settings = BusinessSettings(id=1)
+        db.add(settings)
+
+    settings.business_name = data.businessName
+    settings.location = data.location
+    settings.email = data.email
+    settings.phone = data.phone
+    settings.check_in_time = data.checkInTime
+    settings.check_out_time = data.checkOutTime
+    settings.description = data.description
+
+    db.commit()
+    db.refresh(settings)
+
+    return settings_response(settings)

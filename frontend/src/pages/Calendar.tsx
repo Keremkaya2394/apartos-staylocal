@@ -1,9 +1,13 @@
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { apiFetch } from '../lib/api'
 
 type Apartment = {
   id: number
   name: string
+  location: string
+  price: number
+  capacity: number
 }
 
 type Reservation = {
@@ -13,36 +17,106 @@ type Reservation = {
   checkIn: string
   checkOut: string
   status: 'Confirmed' | 'Cancelled'
+  nightlyPrice: number
+  totalPrice: number
 }
 
-function loadData<T>(key: string, fallback: T): T {
-  try {
-    const saved = localStorage.getItem(key)
-    return saved ? JSON.parse(saved) as T : fallback
-  } catch {
-    return fallback
-  }
-}
+const weekDays = [
+  'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'
+]
 
 function Calendar() {
-  const [apartments] = useState(() =>
-    loadData<Apartment[]>('apartos-apartments', [
-      { id: 1, name: 'Sea View Apartment' },
-      { id: 2, name: 'Garden Suite' }
-    ])
-  )
+  const [apartments, setApartments] = useState<Apartment[]>([])
+  const [reservations, setReservations] = useState<Reservation[]>([])
 
-  const [reservations] = useState(() =>
-    loadData<Reservation[]>('apartos-reservations', [])
-  )
-
-  const [selectedApartment, setSelectedApartment] = useState(
-    apartments[0]?.id.toString() ?? ''
-  )
+  const [selectedApartment, setSelectedApartment] =
+    useState('')
 
   const [currentDate, setCurrentDate] = useState(
-    new Date()
+    () => new Date()
   )
+
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    const controller = new AbortController()
+
+    async function loadCalendarData() {
+      try {
+        setLoading(true)
+        setError('')
+
+        const [
+          apartmentsResponse,
+          reservationsResponse
+        ] = await Promise.all([
+          apiFetch('/api/apartments', {
+            signal: controller.signal
+          }),
+          apiFetch('/api/reservations', {
+            signal: controller.signal
+          })
+        ])
+
+        if (!apartmentsResponse.ok) {
+          throw new Error(
+            `Apartments API: ${apartmentsResponse.status}`
+          )
+        }
+
+        if (!reservationsResponse.ok) {
+          throw new Error(
+            `Reservations API: ${reservationsResponse.status}`
+          )
+        }
+
+        const apartmentData: Apartment[] =
+          await apartmentsResponse.json()
+
+        const reservationData: Reservation[] =
+          await reservationsResponse.json()
+
+        if (controller.signal.aborted) return
+
+        setApartments(apartmentData)
+        setReservations(reservationData)
+
+        setSelectedApartment((current) => {
+          const stillExists = apartmentData.some(
+            (apartment) =>
+              String(apartment.id) === current
+          )
+
+          if (stillExists) {
+            return current
+          }
+
+          return apartmentData.length > 0
+            ? String(apartmentData[0].id)
+            : ''
+        })
+      } catch (err) {
+        if (controller.signal.aborted) return
+
+        console.error('Calendar API error:', err)
+
+        setError(
+          err instanceof Error
+            ? `Could not load calendar: ${err.message}`
+            : 'Could not load calendar.'
+        )
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false)
+        }
+      }
+    }
+
+    void loadCalendarData()
+
+    return () => controller.abort()
+  }, [])
 
   const year = currentDate.getFullYear()
   const month = currentDate.getMonth()
@@ -52,16 +126,14 @@ function Calendar() {
   ) % 7
 
   const daysInMonth = new Date(
-    year, month + 1, 0
+    year,
+    month + 1,
+    0
   ).getDate()
 
   const totalCells = Math.ceil(
     (firstDay + daysInMonth) / 7
   ) * 7
-
-  const weekDays = [
-    'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'
-  ]
 
   function changeMonth(direction: number) {
     setCurrentDate(
@@ -70,7 +142,11 @@ function Calendar() {
   }
 
   function getDateString(day: number) {
-    return `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+    return [
+      year,
+      String(month + 1).padStart(2, '0'),
+      String(day).padStart(2, '0')
+    ].join('-')
   }
 
   function getReservation(day: number) {
@@ -78,7 +154,8 @@ function Calendar() {
 
     return reservations.find(
       (reservation) =>
-        reservation.apartmentId === Number(selectedApartment) &&
+        reservation.apartmentId ===
+          Number(selectedApartment) &&
         reservation.status === 'Confirmed' &&
         date >= reservation.checkIn &&
         date < reservation.checkOut
@@ -88,197 +165,249 @@ function Calendar() {
   const reservedDays = Array.from(
     { length: daysInMonth },
     (_, index) => index + 1
-  ).filter((day) => getReservation(day)).length
+  ).filter(
+    (day) => getReservation(day) !== undefined
+  ).length
 
   const availableDays = daysInMonth - reservedDays
 
-  const occupancyRate = Math.round(
-    (reservedDays / daysInMonth) * 100
-  )
+  const occupancyRate = daysInMonth > 0
+    ? Math.round(
+        (reservedDays / daysInMonth) * 100
+      )
+    : 0
 
   return (
     <div>
       <h1>Availability Calendar</h1>
-      <p>Track apartment availability and occupancy.</p>
 
-      <section className="apartment-form-section">
-        <div className="apartment-form">
-          <label>
-            Select Apartment
-            <select
-              value={selectedApartment}
-              onChange={(event) =>
-                setSelectedApartment(event.target.value)
-              }
-            >
-              {apartments.length === 0 && (
-                <option value="">No apartments available</option>
-              )}
+      <p>
+        Track apartment availability using
+        PostgreSQL reservations.
+      </p>
 
-              {apartments.map((apartment) => (
-                <option
-                  key={apartment.id}
-                  value={apartment.id}
-                >
-                  {apartment.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-      </section>
+      {loading && (
+        <p role="status" style={{ marginTop: '20px' }}>
+          Loading calendar data...
+        </p>
+      )}
 
-      {apartments.length > 0 ? (
+      {error && (
+        <p
+          role="alert"
+          style={{
+            color: '#dc2626',
+            marginTop: '20px'
+          }}
+        >
+          {error}
+        </p>
+      )}
+
+      {!loading && !error && (
         <>
-          <div className="stats">
-            <div className="stat-card">
-              <h3>Available Days</h3>
-              <strong>{availableDays}</strong>
-            </div>
+          <section className="apartment-form-section">
+            <div className="apartment-form">
+              <label>
+                Select Apartment
 
-            <div className="stat-card">
-              <h3>Reserved Days</h3>
-              <strong>{reservedDays}</strong>
-            </div>
-
-            <div className="stat-card">
-              <h3>Occupancy Rate</h3>
-              <strong>{occupancyRate}%</strong>
-            </div>
-          </div>
-
-          <section
-            className="apartment-list-section"
-            style={{ marginBottom: '30px' }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: '10px',
-                marginBottom: '25px'
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => changeMonth(-1)}
-                style={navigationButton}
-              >
-                ←
-              </button>
-
-              <h2 style={{ margin: 0, textAlign: 'center' }}>
-                {currentDate.toLocaleDateString('en-US', {
-                  month: 'long',
-                  year: 'numeric'
-                })}
-              </h2>
-
-              <button
-                type="button"
-                onClick={() => changeMonth(1)}
-                style={navigationButton}
-              >
-                →
-              </button>
-            </div>
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(7, minmax(0, 1fr))',
-                gap: '6px'
-              }}
-            >
-              {weekDays.map((day) => (
-                <div
-                  key={day}
-                  style={{
-                    textAlign: 'center',
-                    padding: '10px 0',
-                    color: '#64748b',
-                    fontSize: '12px',
-                    fontWeight: 600
-                  }}
-                >
-                  {day}
-                </div>
-              ))}
-
-              {Array.from(
-                { length: totalCells },
-                (_, index) => {
-                  const day = index - firstDay + 1
-
-                  if (day < 1 || day > daysInMonth) {
-                    return <div key={index} />
+                <select
+                  value={selectedApartment}
+                  onChange={(event) =>
+                    setSelectedApartment(
+                      event.target.value
+                    )
                   }
+                >
+                  {apartments.length === 0 && (
+                    <option value="">
+                      No apartments available
+                    </option>
+                  )}
 
-                  const reservation = getReservation(day)
-
-                  return (
-                    <div
-                      key={index}
-                      title={
-                        reservation
-                          ? reservation.guestName
-                          : 'Available'
-                      }
-                      style={{
-                        minHeight: '75px',
-                        padding: '8px',
-                        borderRadius: '8px',
-                        overflow: 'hidden',
-                        background: reservation
-                          ? '#fee2e2'
-                          : '#dcfce7',
-                        color: reservation
-                          ? '#991b1b'
-                          : '#166534'
-                      }}
+                  {apartments.map((apartment) => (
+                    <option
+                      key={apartment.id}
+                      value={apartment.id}
                     >
-                      <strong>{day}</strong>
-
-                      {reservation && (
-                        <div
-                          style={{
-                            fontSize: '11px',
-                            marginTop: '6px',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap'
-                          }}
-                        >
-                          {reservation.guestName}
-                        </div>
-                      )}
-                    </div>
-                  )
-                }
-              )}
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                gap: '20px',
-                marginTop: '25px',
-                flexWrap: 'wrap'
-              }}
-            >
-              <span style={{ color: '#166534' }}>
-                🟩 Available
-              </span>
-
-              <span style={{ color: '#991b1b' }}>
-                🟥 Reserved
-              </span>
+                      {apartment.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
           </section>
+
+          {apartments.length > 0 && selectedApartment ? (
+            <>
+              <div className="stats">
+                <div className="stat-card">
+                  <h3>Available Days</h3>
+                  <strong>{availableDays}</strong>
+                </div>
+
+                <div className="stat-card">
+                  <h3>Reserved Days</h3>
+                  <strong>{reservedDays}</strong>
+                </div>
+
+                <div className="stat-card">
+                  <h3>Occupancy Rate</h3>
+                  <strong>{occupancyRate}%</strong>
+                </div>
+              </div>
+
+              <section
+                className="apartment-list-section"
+                style={{ marginBottom: '30px' }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '10px',
+                    marginBottom: '25px'
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => changeMonth(-1)}
+                    style={navigationButton}
+                    aria-label="Previous month"
+                  >
+                    ←
+                  </button>
+
+                  <h2
+                    style={{
+                      margin: 0,
+                      textAlign: 'center'
+                    }}
+                  >
+                    {currentDate.toLocaleDateString(
+                      'en-US',
+                      {
+                        month: 'long',
+                        year: 'numeric'
+                      }
+                    )}
+                  </h2>
+
+                  <button
+                    type="button"
+                    onClick={() => changeMonth(1)}
+                    style={navigationButton}
+                    aria-label="Next month"
+                  >
+                    →
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns:
+                      'repeat(7, minmax(0, 1fr))',
+                    gap: '6px'
+                  }}
+                >
+                  {weekDays.map((day) => (
+                    <div
+                      key={day}
+                      style={{
+                        textAlign: 'center',
+                        padding: '10px 0',
+                        color: '#64748b',
+                        fontSize: '12px',
+                        fontWeight: 600
+                      }}
+                    >
+                      {day}
+                    </div>
+                  ))}
+
+                  {Array.from(
+                    { length: totalCells },
+                    (_, index) => {
+                      const day = index - firstDay + 1
+
+                      if (
+                        day < 1 ||
+                        day > daysInMonth
+                      ) {
+                        return <div key={index} />
+                      }
+
+                      const reservation =
+                        getReservation(day)
+
+                      return (
+                        <div
+                          key={index}
+                          title={
+                            reservation
+                              ? `Reserved: ${reservation.guestName}`
+                              : 'Available'
+                          }
+                          style={{
+                            minHeight: '75px',
+                            padding: '8px',
+                            borderRadius: '8px',
+                            overflow: 'hidden',
+                            background: reservation
+                              ? '#fee2e2'
+                              : '#dcfce7',
+                            color: reservation
+                              ? '#991b1b'
+                              : '#166534'
+                          }}
+                        >
+                          <strong>{day}</strong>
+
+                          {reservation && (
+                            <div
+                              style={{
+                                fontSize: '11px',
+                                marginTop: '6px',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap'
+                              }}
+                            >
+                              {reservation.guestName}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    }
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    gap: '20px',
+                    marginTop: '25px',
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <span style={{ color: '#166534' }}>
+                    🟩 Available
+                  </span>
+
+                  <span style={{ color: '#991b1b' }}>
+                    🟥 Reserved
+                  </span>
+                </div>
+              </section>
+            </>
+          ) : (
+            <p>
+              Add an apartment to use the calendar.
+            </p>
+          )}
         </>
-      ) : (
-        <p>Add an apartment to use the calendar.</p>
       )}
     </div>
   )
@@ -294,3 +423,4 @@ const navigationButton = {
 }
 
 export default Calendar
+

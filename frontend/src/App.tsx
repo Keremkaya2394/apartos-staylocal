@@ -1,5 +1,5 @@
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import {
   Building2,
@@ -10,7 +10,8 @@ import {
   ArrowUpFromLine,
   BedDouble,
   CalendarDays,
-  ChevronDown
+  ChevronDown,
+  LogOut
 } from 'lucide-react'
 
 import Sidebar from './components/Sidebar'
@@ -18,6 +19,7 @@ import StatCard from './components/StatCard'
 import ReservationTable from './components/ReservationTable'
 import type { Reservation } from './components/ReservationTable'
 
+import Login from './pages/Login'
 import Apartments from './pages/Apartments'
 import Reservations from './pages/Reservations'
 import Calendar from './pages/Calendar'
@@ -35,82 +37,210 @@ type Apartment = {
   capacity: number
 }
 
-type Business = {
+type BusinessSettings = {
   businessName: string
+  location: string
+  email: string
+  phone: string
+  checkInTime: string
+  checkOutTime: string
+  description: string
 }
 
-const initialApartments: Apartment[] = [
-  {
-    id: 1,
-    name: 'Sea View Apartment',
-    location: 'Demre, Antalya',
-    price: 2500,
-    capacity: 4
-  },
-  {
-    id: 2,
-    name: 'Garden Suite',
-    location: 'Kaş, Antalya',
-    price: 3200,
-    capacity: 3
-  }
-]
-
-function loadData<T>(key: string, fallback: T): T {
-  try {
-    const saved = localStorage.getItem(key)
-    return saved ? JSON.parse(saved) as T : fallback
-  } catch {
-    return fallback
-  }
+type AuthUser = {
+  id: number
+  username: string
+  role: string
 }
+
+const API_URL = (
+  import.meta.env.VITE_API_URL ||
+  'http://127.0.0.1:8001'
+).replace(/\/$/, '')
 
 function App() {
+  const [token, setToken] = useState<string | null>(() =>
+    sessionStorage.getItem('apartos-access-token')
+  )
+
+  const [user, setUser] = useState<AuthUser | null>(null)
+  const [checkingAuth, setCheckingAuth] = useState(true)
   const [activePage, setActivePage] = useState('Dashboard')
 
-  const [apartments, setApartments] = useState(() =>
-    loadData<Apartment[]>(
-      'apartos-apartments',
-      initialApartments
-    )
+  const [apartments, setApartments] = useState<Apartment[]>([])
+  const [reservations, setReservations] = useState<Reservation[]>([])
+  const [businessName, setBusinessName] = useState(
+    'ApartOS Property'
   )
 
-  const [reservations, setReservations] = useState(() =>
-    loadData<Reservation[]>(
-      'apartos-reservations',
-      []
-    )
-  )
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
 
-  const [business, setBusiness] = useState(() =>
-    loadData<Business>(
-      'apartos-settings',
-      { businessName: 'ApartOS Property' }
+  function logout() {
+    sessionStorage.removeItem('apartos-access-token')
+    setToken(null)
+    setUser(null)
+    setActivePage('Dashboard')
+    setApartments([])
+    setReservations([])
+    setBusinessName('ApartOS Property')
+  }
+
+  function handleLogin(accessToken: string) {
+    sessionStorage.setItem(
+      'apartos-access-token',
+      accessToken
     )
-  )
+    setToken(accessToken)
+  }
+
+  // Verify the login token with FastAPI.
+  useEffect(() => {
+    const controller = new AbortController()
+
+    async function verifyLogin() {
+      if (!token) {
+        setUser(null)
+        setCheckingAuth(false)
+        return
+      }
+
+      setCheckingAuth(true)
+
+      try {
+        const response = await fetch(
+          `${API_URL}/api/auth/me`,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`
+            },
+            signal: controller.signal
+          }
+        )
+
+        if (!response.ok) {
+          throw new Error('Session expired.')
+        }
+
+        const data: AuthUser = await response.json()
+
+        if (data.role !== 'admin') {
+          throw new Error('Admin access required.')
+        }
+
+        if (!controller.signal.aborted) {
+          setUser(data)
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          console.error('Login verification error:', err)
+          sessionStorage.removeItem('apartos-access-token')
+          setToken(null)
+          setUser(null)
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setCheckingAuth(false)
+        }
+      }
+    }
+
+    void verifyLogin()
+
+    return () => controller.abort()
+  }, [token])
+
+  // Load PostgreSQL data after authentication.
+  useEffect(() => {
+    if (!token || !user) return
+
+    const controller = new AbortController()
+
+    async function loadDashboardData() {
+      try {
+        setLoading(true)
+        setError('')
+
+        const headers = {
+          Authorization: `Bearer ${token}`
+        }
+
+        const [
+          apartmentsResponse,
+          reservationsResponse,
+          settingsResponse
+        ] = await Promise.all([
+          fetch(`${API_URL}/api/apartments`, {
+            headers,
+            signal: controller.signal
+          }),
+          fetch(`${API_URL}/api/reservations`, {
+            headers,
+            signal: controller.signal
+          }),
+          fetch(`${API_URL}/api/settings`, {
+            headers,
+            signal: controller.signal
+          })
+        ])
+
+        if (
+          apartmentsResponse.status === 401 ||
+          reservationsResponse.status === 401 ||
+          settingsResponse.status === 401
+        ) {
+          sessionStorage.removeItem('apartos-access-token')
+          setToken(null)
+          setUser(null)
+          return
+        }
+
+        if (
+          !apartmentsResponse.ok ||
+          !reservationsResponse.ok ||
+          !settingsResponse.ok
+        ) {
+          throw new Error('Could not fetch dashboard data.')
+        }
+
+        const apartmentData: Apartment[] =
+          await apartmentsResponse.json()
+
+        const reservationData: Reservation[] =
+          await reservationsResponse.json()
+
+        const settingsData: BusinessSettings =
+          await settingsResponse.json()
+
+        if (controller.signal.aborted) return
+
+        setApartments(apartmentData)
+        setReservations(reservationData)
+        setBusinessName(
+          settingsData.businessName?.trim() ||
+          'ApartOS Property'
+        )
+      } catch (err) {
+        if (controller.signal.aborted) return
+
+        console.error('Dashboard API error:', err)
+        setError(
+          'Could not refresh Dashboard data. ' +
+          'Please check the FastAPI connection.'
+        )
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false)
+        }
+      }
+    }
+
+    void loadDashboardData()
+
+    return () => controller.abort()
+  }, [activePage, token, user])
 
   function changePage(page: string) {
-    setApartments(
-      loadData<Apartment[]>(
-        'apartos-apartments',
-        initialApartments
-      )
-    )
-
-    setReservations(
-      loadData<Reservation[]>(
-        'apartos-reservations',
-        []
-      )
-    )
-
-    setBusiness(
-      loadData<Business>(
-        'apartos-settings',
-        { businessName: 'ApartOS Property' }
-      )
-    )
-
     setActivePage(page)
   }
 
@@ -169,8 +299,10 @@ function App() {
       )
   ).length
 
-  const availableApartments =
+  const availableApartments = Math.max(
+    0,
     totalApartments - occupiedApartments
+  )
 
   const occupancyRate = totalApartments > 0
     ? Math.round(
@@ -178,19 +310,34 @@ function App() {
       )
     : 0
 
-  const businessName =
-    business.businessName || 'ApartOS Property'
+  if (checkingAuth) {
+    return (
+      <div
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          color: '#334155'
+        }}
+      >
+        Checking administrator session...
+      </div>
+    )
+  }
+
+  if (!token || !user) {
+    return <Login onLogin={handleLogin} />
+  }
 
   return (
     <div className="dashboard-layout">
-
       <Sidebar
         activePage={activePage}
         onPageChange={changePage}
       />
 
       <div className="workspace">
-
         <header className="topbar">
           <div className="breadcrumb">
             <span>Workspace</span>
@@ -199,7 +346,6 @@ function App() {
           </div>
 
           <div className="topbar-actions">
-
             <div className="topbar-date">
               <CalendarDays size={17} />
               <span>
@@ -224,14 +370,32 @@ function App() {
               <ChevronDown size={16} />
             </button>
 
+            <button
+              type="button"
+              title="Log out"
+              aria-label="Log out"
+              onClick={logout}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '10px 12px',
+                border: '1px solid #e2e8f0',
+                background: 'white',
+                color: '#dc2626',
+                borderRadius: '8px',
+                cursor: 'pointer'
+              }}
+            >
+              <LogOut size={17} />
+              <span>Logout</span>
+            </button>
           </div>
         </header>
 
         <main className="dashboard-content">
-
           {activePage === 'Dashboard' && (
             <>
-
               <div className="dashboard-heading">
                 <div>
                   <span className="page-eyebrow">
@@ -249,17 +413,32 @@ function App() {
                 <button
                   type="button"
                   className="primary-button"
-                  onClick={() =>
-                    changePage('Reservations')
-                  }
+                  onClick={() => changePage('Reservations')}
                 >
                   <CalendarCheck size={18} />
                   New Reservation
                 </button>
               </div>
 
-              <div className="stats">
+              {loading && (
+                <p role="status" className="muted-text">
+                  Loading data from PostgreSQL...
+                </p>
+              )}
 
+              {error && (
+                <p
+                  role="alert"
+                  style={{
+                    color: '#dc2626',
+                    marginBottom: '16px'
+                  }}
+                >
+                  {error}
+                </p>
+              )}
+
+              <div className="stats">
                 <StatCard
                   title="Total Apartments"
                   value={totalApartments}
@@ -293,13 +472,10 @@ function App() {
                   description="Across all apartments"
                   color="orange"
                 />
-
               </div>
 
               <div className="overview-grid">
-
                 <section className="overview-card">
-
                   <div className="section-heading">
                     <h2>Today's Operations</h2>
                   </div>
@@ -352,17 +528,15 @@ function App() {
                       {occupiedApartments}
                     </strong>
                   </div>
-
                 </section>
 
                 <section className="overview-card">
-
                   <div className="section-heading">
                     <h2>Current Occupancy</h2>
                   </div>
 
                   <p className="muted-text">
-                    Live overview of apartment availability
+                    Based on confirmed PostgreSQL reservations
                   </p>
 
                   <div
@@ -401,40 +575,29 @@ function App() {
                   >
                     View Availability Calendar →
                   </button>
-
                 </section>
-
               </div>
 
               <ReservationTable
                 reservations={reservations}
                 apartments={apartments}
               />
-
             </>
           )}
 
           {activePage === 'Apartments' && <Apartments />}
-
           {activePage === 'Reservations' && <Reservations />}
-
           {activePage === 'Calendar' && <Calendar />}
-
           {activePage === 'Guests' && <Guests />}
-
           {activePage === 'Revenue' && <Revenue />}
-
           {activePage === 'Settings' && <Settings />}
 
           <footer className="workspace-footer">
             <span>ApartOS Property Management</span>
             <span>Version 2.0</span>
           </footer>
-
         </main>
-
       </div>
-
     </div>
   )
 }
