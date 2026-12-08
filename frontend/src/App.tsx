@@ -26,6 +26,8 @@ import Calendar from './pages/Calendar'
 import Revenue from './pages/Revenue'
 import Guests from './pages/Guests'
 import Settings from './pages/Settings'
+import BookingRequests from './pages/BookingRequests'
+import ApartmentDetailsEditor from './components/ApartmentDetailsEditor'
 
 import './App.css'
 
@@ -94,7 +96,6 @@ function App() {
     setToken(accessToken)
   }
 
-  // Verify the login token with FastAPI.
   useEffect(() => {
     const controller = new AbortController()
 
@@ -150,7 +151,6 @@ function App() {
     return () => controller.abort()
   }, [token])
 
-  // Load PostgreSQL data after authentication.
   useEffect(() => {
     if (!token || !user) return
 
@@ -585,8 +585,15 @@ function App() {
             </>
           )}
 
-          {activePage === 'Apartments' && <Apartments />}
+          {activePage === 'Apartments' && (
+            <>
+              <Apartments />
+              <ApartmentDetailsEditor />
+            </>
+          )}
+
           {activePage === 'Reservations' && <Reservations />}
+          {activePage === 'Booking Requests' && <BookingRequests />}
           {activePage === 'Calendar' && <Calendar />}
           {activePage === 'Guests' && <Guests />}
           {activePage === 'Revenue' && <Revenue />}

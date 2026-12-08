@@ -1,3 +1,4 @@
+
 from contextlib import asynccontextmanager
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
@@ -19,7 +20,18 @@ from sqlalchemy.orm import Session
 from .database import Base, engine, get_db
 from .models import Apartment, BusinessSettings, Reservation
 from .auth import router as auth_router, require_admin
-from .payment_history import router as payment_router, sync_legacy_payment
+from .payment_history import (
+    router as payment_router,
+    sync_legacy_payment,
+)
+from .staylocal_public import router as staylocal_public_router
+from .booking_requests import (
+    public_router as booking_public_router,
+    admin_router as booking_admin_router,
+)
+from .apartment_details_admin import (
+    router as apartment_details_router,
+)
 
 
 DEFAULT_BUSINESS_SETTINGS = {
@@ -42,7 +54,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="ApartOS + StayLocal API",
     description="Apartment management and booking platform",
-    version="1.8.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
@@ -59,14 +71,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-# Login endpoints remain public; /api/auth/me checks its token.
 app.include_router(auth_router)
 app.include_router(payment_router)
+app.include_router(staylocal_public_router)
+app.include_router(booking_public_router)
+app.include_router(booking_admin_router)
+app.include_router(apartment_details_router)
 
-# --------------------------------
-# Pydantic schemas
-# --------------------------------
+
+# -------------------------------
+# Schemas
+# -------------------------------
 
 class ApartmentCreate(BaseModel):
     name: str = Field(min_length=1, max_length=150)
@@ -88,11 +103,17 @@ class ReservationCreate(BaseModel):
     checkOut: date
     guestPhone: str | None = Field(default=None, max_length=30)
     guestEmail: str | None = Field(default=None, max_length=254)
-    amountPaid: Decimal | None = Field(default=None, ge=0, decimal_places=2)
+    amountPaid: Decimal | None = Field(
+        default=None,
+        ge=0,
+        decimal_places=2,
+    )
 
     @field_validator("guestPhone", "guestEmail")
     @classmethod
-    def clean_optional_contact(cls, value: str | None) -> str | None:
+    def clean_optional_contact(
+        cls, value: str | None
+    ) -> str | None:
         if value is None:
             return None
         return value.strip() or None
@@ -136,16 +157,15 @@ class BusinessSettingsSchema(BaseModel):
     @classmethod
     def validate_business_name(cls, value: str) -> str:
         value = value.strip()
-
         if not value:
             raise ValueError("Business name cannot be empty.")
-
         return value
 
 
 def money(value: float | Decimal) -> Decimal:
     return Decimal(str(value)).quantize(
-        Decimal("0.01"), rounding=ROUND_HALF_UP
+        Decimal("0.01"),
+        rounding=ROUND_HALF_UP,
     )
 
 
@@ -153,7 +173,10 @@ def validate_paid(amount: Decimal, total: Decimal) -> None:
     if amount < 0 or amount > total:
         raise HTTPException(
             status_code=422,
-            detail="Amount paid must be between zero and the total price.",
+            detail=(
+                "Amount paid must be between zero "
+                "and the total price."
+            ),
         )
 
 
@@ -163,9 +186,12 @@ def reservation_response(
     total = money(reservation.total_price)
     paid = money(reservation.amount_paid or 0)
     remaining = max(Decimal("0.00"), total - paid)
+
     payment_status = (
-        "Unpaid" if paid == 0
-        else "Paid" if remaining == 0
+        "Unpaid"
+        if paid == 0
+        else "Paid"
+        if remaining == 0
         else "Partial"
     )
 
@@ -200,15 +226,15 @@ def settings_response(
     )
 
 
-# --------------------------------
-# General endpoints
-# --------------------------------
+# -------------------------------
+# General
+# -------------------------------
 
 @app.get("/")
 def root():
     return {
         "message": "Welcome to ApartOS API",
-        "version": "1.8.0",
+        "version": "2.1.0",
         "status": "running",
     }
 
@@ -221,16 +247,18 @@ def health_check():
     }
 
 
-# --------------------------------
-# Apartment endpoints
-# --------------------------------
+# -------------------------------
+# Apartments
+# -------------------------------
 
 @app.get(
     "/api/apartments",
     dependencies=[Depends(require_admin)],
     response_model=list[ApartmentResponse],
 )
-def get_apartments(db: Session = Depends(get_db)):
+def get_apartments(
+    db: Session = Depends(get_db),
+):
     return db.scalars(
         select(Apartment).order_by(Apartment.id)
     ).all()
@@ -247,11 +275,9 @@ def create_apartment(
     db: Session = Depends(get_db),
 ):
     apartment = Apartment(**data.model_dump())
-
     db.add(apartment)
     db.commit()
     db.refresh(apartment)
-
     return apartment
 
 
@@ -278,7 +304,6 @@ def update_apartment(
 
     db.commit()
     db.refresh(apartment)
-
     return apartment
 
 
@@ -300,9 +325,9 @@ def delete_apartment(
         )
 
     existing_reservation = db.scalars(
-        select(Reservation).where(
-            Reservation.apartment_id == apartment_id
-        ).limit(1)
+        select(Reservation)
+        .where(Reservation.apartment_id == apartment_id)
+        .limit(1)
     ).first()
 
     if existing_reservation is not None:
@@ -325,9 +350,9 @@ def delete_apartment(
         )
 
 
-# --------------------------------
-# Reservation endpoints
-# --------------------------------
+# -------------------------------
+# Reservations
+# -------------------------------
 
 @app.get(
     "/api/reservations",
@@ -374,7 +399,6 @@ def create_reservation(
             detail="Check-out must be after check-in.",
         )
 
-    # Serialize concurrent bookings for one apartment.
     db.execute(
         text("SELECT pg_advisory_xact_lock(:apartment_id)"),
         {"apartment_id": data.apartmentId},
@@ -409,7 +433,13 @@ def create_reservation(
     nights = (data.checkOut - data.checkIn).days
     nightly_price = round(apartment.price, 2)
     total_price = round(nights * nightly_price, 2)
-    paid = money(data.amountPaid) if data.amountPaid is not None else Decimal("0.00")
+
+    paid = (
+        money(data.amountPaid)
+        if data.amountPaid is not None
+        else Decimal("0.00")
+    )
+
     validate_paid(paid, money(total_price))
 
     reservation = Reservation(
@@ -427,8 +457,10 @@ def create_reservation(
     )
 
     db.add(reservation)
-    db.flush()  # Ensure the parent reservation exists for the FK.
+    db.flush()
+
     sync_legacy_payment(db, reservation, paid)
+
     db.commit()
     db.refresh(reservation)
 
@@ -459,8 +491,6 @@ def update_reservation(
             detail="Check-out must be after check-in.",
         )
 
-    # Lock the target apartment, as in reservation creation, to
-    # prevent two concurrent changes from booking the same dates.
     db.execute(
         text("SELECT pg_advisory_xact_lock(:apartment_id)"),
         {"apartment_id": data.apartmentId},
@@ -513,26 +543,27 @@ def update_reservation(
 
     nights = (data.checkOut - data.checkIn).days
     nightly_price = round(apartment.price, 2)
-
     new_total = money(nights * nightly_price)
-    # Preserve the existing payment when an older frontend omits amountPaid.
+
     paid = (
         money(data.amountPaid)
         if data.amountPaid is not None
         else money(reservation.amount_paid or 0)
     )
+
     validate_paid(paid, new_total)
-    # A payment ledger must always agree with the cached amount_paid.
-    # Once dated payments exist, direct edits of that amount are blocked.
+
     sync_legacy_payment(db, reservation, paid)
 
     reservation.apartment_id = apartment.id
     reservation.guest_name = guest_name
-    # Older frontends omit these fields; do not erase saved contacts.
+
     if "guestPhone" in data.model_fields_set:
         reservation.guest_phone = data.guestPhone
+
     if "guestEmail" in data.model_fields_set:
         reservation.guest_email = data.guestEmail
+
     reservation.amount_paid = float(paid)
     reservation.check_in = data.checkIn
     reservation.check_out = data.checkOut
@@ -541,6 +572,7 @@ def update_reservation(
 
     db.commit()
     db.refresh(reservation)
+
     return reservation_response(reservation)
 
 
@@ -571,9 +603,9 @@ def cancel_reservation(
     return reservation_response(reservation)
 
 
-# --------------------------------
-# Business settings endpoints
-# --------------------------------
+# -------------------------------
+# Business Settings
+# -------------------------------
 
 @app.get(
     "/api/settings",
@@ -602,7 +634,6 @@ def save_settings(
     data: BusinessSettingsSchema,
     db: Session = Depends(get_db),
 ):
-    # Lock the singleton settings row/key.
     db.execute(
         text("SELECT pg_advisory_xact_lock(987654321)"),
     )

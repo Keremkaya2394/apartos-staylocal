@@ -1,8 +1,8 @@
-
 import {
   LayoutDashboard,
   Building2,
   CalendarCheck,
+  ClipboardList,
   CalendarDays,
   UsersRound,
   ChartNoAxesCombined,
@@ -19,6 +19,7 @@ const menuItems = [
   { name: 'Dashboard', icon: LayoutDashboard },
   { name: 'Apartments', icon: Building2 },
   { name: 'Reservations', icon: CalendarCheck },
+  { name: 'Booking Requests', icon: ClipboardList },
   { name: 'Calendar', icon: CalendarDays },
   { name: 'Guests', icon: UsersRound },
   { name: 'Revenue', icon: ChartNoAxesCombined },
